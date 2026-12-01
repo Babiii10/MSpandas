@@ -774,10 +774,26 @@ analysisTabPanelNewSamplesAlignementGrouping <- function() {
               step = 0.5,
               value = 3
             )
+          ),
+          awesomeCheckbox(
+            inputId = "useRansacFilter_newSample",
+            label = "Use RANSAC filter (global linear trend)",
+            value = FALSE
+          ),
+          conditionalPanel(
+            condition = "input.useRansacFilter_newSample == true",
+            numericInput(
+              inputId = "ransacThreshold_newSample",
+              label = "RANSAC threshold (CE-time units)",
+              min = 1,
+              max = 2000,
+              step = 10,
+              value = 100
+            )
           )
-          
+
         ),
-        
+
         ##~~~~~~~~~~~~~~~~~~ Parameters for correction model with kernel density ~~~~~~~~~~~~#
         ##~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~#
         ##~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~#

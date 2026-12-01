@@ -11263,6 +11263,46 @@ observeEvent(ignoreNULL = TRUE,
              })
 
 
+##~~~~~~~~~~~~~~~~~~~~ RANSAC filter (droite globale robuste) ~~~~~~~~~~~~~~#
+## Alternative aux deux filtres ci-dessous : tire au hasard des paires de
+## points, ajuste la droite qu'ils définissent, compte les "inliers" (points
+## à moins de `threshold` de cette droite), garde la droite qui maximise le
+## nombre d'inliers, puis ré-estime la droite finale par régression linéaire
+## sur ces seuls inliers. Contrairement au filtre robuste (crête de densité,
+## local), c'est une tendance GLOBALE unique — rapide et efficace si la
+## dérive CE-time est quasi-linéaire, moins adapté si elle est fortement
+## courbée (le filtre robuste reste préférable dans ce cas).
+ransac_filter_points <- function(data_to_filter, threshold, n_iter = 2000, min_inliers = 10) {
+  X <- data_to_filter$rt.2
+  Y <- data_to_filter$rt.1
+  n <- length(X)
+
+  best_inliers <- NULL
+  max_inliers <- 0
+
+  for (i in seq_len(n_iter)) {
+    idx <- sample.int(n, 2)
+    if (abs(X[idx[1]] - X[idx[2]]) < 1e-8) next
+
+    slope <- (Y[idx[2]] - Y[idx[1]]) / (X[idx[2]] - X[idx[1]])
+    intercept <- Y[idx[1]] - slope * X[idx[1]]
+
+    residuals_val <- abs(Y - (intercept + slope * X))
+    inliers <- which(residuals_val <= threshold)
+
+    if (length(inliers) > max_inliers && length(inliers) >= min_inliers) {
+      max_inliers <- length(inliers)
+      best_inliers <- inliers
+    }
+  }
+
+  if (is.null(best_inliers)) {
+    return(NULL)
+  }
+
+  data_to_filter[best_inliers, ]
+}
+
 ##~~~~~~~~~~~~~~~~~~~~ Robust line filter (alternative au filtre d'intensité) #
 ## Suit la CRÊTE de densité 2D (déjà calculée pour le filtre de densité
 ## existant) plutôt que d'ajuster une régression globale. Pour chaque
@@ -11276,11 +11316,26 @@ filter_points_for_correction <- function(data_to_filter,
                                          intensity_filter,
                                          robust_threshold = 3,
                                          bandwidth_filter = 20,
-                                         grid_size = 500) {
+                                         grid_size = 500,
+                                         use_ransac = FALSE,
+                                         ransac_threshold = 100) {
+  if (isTRUE(use_ransac)) {
+    if (nrow(data_to_filter) < 10) {
+      message("--- RANSAC : pas assez de points (<10), filtre d'intensité utilisé en repli ---")
+      return(data_to_filter %>% dplyr::filter(maxo.2 >= intensity_filter))
+    }
+    ransac_result <- ransac_filter_points(data_to_filter, threshold = suppressWarnings(as.numeric(ransac_threshold)))
+    if (is.null(ransac_result)) {
+      message("--- RANSAC : aucun modèle valide trouvé, filtre d'intensité utilisé en repli ---")
+      return(data_to_filter %>% dplyr::filter(maxo.2 >= intensity_filter))
+    }
+    return(ransac_result)
+  }
+
   if (!isTRUE(use_robust)) {
     return(data_to_filter %>% dplyr::filter(maxo.2 >= intensity_filter))
   }
-  
+
   if (nrow(data_to_filter) < 10) {
     message("--- Robust ridge filter : pas assez de points (<10), filtre d'intensité utilisé en repli ---")
     return(data_to_filter %>% dplyr::filter(maxo.2 >= intensity_filter))
@@ -11401,7 +11456,9 @@ observeEvent(ignoreNULL = TRUE,
                          intensity_filter = req(input$intensityFilter),
                          robust_threshold = input$robustLineThreshold,
                          bandwidth_filter = req(input$bandwidth_Filter),
-                         grid_size = req(input$gridSize)
+                         grid_size = req(input$gridSize),
+                         use_ransac = isTRUE(input$useRansacFilter),
+                         ransac_threshold = input$ransacThreshold
                        )
                    }
                  })
@@ -11737,6 +11794,8 @@ observeEvent(ignoreNULL = TRUE,
                                Min_Density      = input$minDensity,
                                Use_Robust_Filter = isTRUE(input$useRobustLineFilter),
                                Robust_Threshold  = if (isTRUE(input$useRobustLineFilter)) input$robustLineThreshold else NA_real_,
+                               Use_RANSAC_Filter = isTRUE(input$useRansacFilter),
+                               RANSAC_Threshold  = if (isTRUE(input$useRansacFilter)) input$ransacThreshold else NA_real_,
                                stringsAsFactors = FALSE
                              )
                              existing_log <- isolate(RvarsCorrectionTime$kernelDensity_params_log)
@@ -13378,11 +13437,13 @@ output$modal_rt_params_info <- renderUI({
     tags$span(tags$b("Min density: "), row$Min_Density),
     tags$br(),
     tags$span(
-      tags$b("Robust filter: "),
-      if (isTRUE(row$Use_Robust_Filter)) {
-        paste0("Yes (threshold: ", row$Robust_Threshold, " x MAD)")
+      tags$b("Filter: "),
+      if (isTRUE(row$Use_RANSAC_Filter)) {
+        paste0("RANSAC (threshold: ", row$RANSAC_Threshold, ")")
+      } else if (isTRUE(row$Use_Robust_Filter)) {
+        paste0("Robust line (threshold: ", row$Robust_Threshold, " x MAD)")
       } else {
-        "No (intensity filter)"
+        "Intensity filter"
       }
     )
   )
@@ -13591,7 +13652,9 @@ apply_kernel_density_correction <- function(sample_sel,
                                             min_density,
                                             use_robust = FALSE,
                                             robust_threshold = 3,
-                                            grid_size = 500) {
+                                            grid_size = 500,
+                                            use_ransac = FALSE,
+                                            ransac_threshold = 100) {
   
   if (is.null(RvarsCorrectionTime$peakListAligned) ||
       is.null(RvarsCorrectionTime$ref_sample_samplePeaks) ||
@@ -13622,7 +13685,9 @@ apply_kernel_density_correction <- function(sample_sel,
     intensity_filter = intensity_filter,
     robust_threshold = robust_threshold,
     bandwidth_filter = bandwidth_filter,
-    grid_size = grid_size
+    grid_size = grid_size,
+    use_ransac = isTRUE(use_ransac),
+    ransac_threshold = ransac_threshold
   )
   if (nrow(data_filtered) == 0)
     return(list(success = FALSE, reason = "filtre d'intensité trop restrictif"))
@@ -13668,6 +13733,8 @@ apply_kernel_density_correction <- function(sample_sel,
     Min_Density      = min_density,
     Use_Robust_Filter   = isTRUE(use_robust),
     Robust_Threshold    = if (isTRUE(use_robust)) robust_threshold else NA_real_,
+    Use_RANSAC_Filter   = isTRUE(use_ransac),
+    RANSAC_Threshold    = if (isTRUE(use_ransac)) ransac_threshold else NA_real_,
     stringsAsFactors = FALSE
   )
   existing_log <- isolate(RvarsCorrectionTime$kernelDensity_params_log)
@@ -13727,9 +13794,11 @@ observeEvent(input$applyBatchKernelParams, ignoreNULL = TRUE, {
   intfilter_col <- col_names[grepl(pattern = "^Intensity_Filter", col_names, ignore.case = TRUE)][1]
   minden_col <- col_names[grepl(pattern = "Min_Density", col_names, ignore.case = TRUE)][1]
   corrkernel_col <- col_names[grepl(pattern = "Bandwidth_Model", col_names, ignore.case = TRUE)][1]
-  # Colonnes optionnelles : absentes du fichier -> filtre robuste désactivé (comportement inchangé)
+  # Colonnes optionnelles : absentes du fichier -> filtre désactivé (comportement inchangé)
   userobust_col <- col_names[grepl("^Use.?Robust.?Filter$", col_names, ignore.case = TRUE)][1]
   robustthresh_col <- col_names[grepl("^Robust.?Threshold$", col_names, ignore.case = TRUE)][1]
+  useransac_col <- col_names[grepl("^Use.?RANSAC.?Filter$", col_names, ignore.case = TRUE)][1]
+  ransacthresh_col <- col_names[grepl("^RANSAC.?Threshold$", col_names, ignore.case = TRUE)][1]
 
   missing_cols <- c("Sample", "Bandwidth_Filter", "Intensity_Filter", "Min_Density", "Bandwidth_Model")[
     is.na(c(datafile_col, bandwith_col, intfilter_col, minden_col, corrkernel_col))
@@ -13777,7 +13846,16 @@ observeEvent(input$applyBatchKernelParams, ignoreNULL = TRUE, {
         NA_real_
       }
       if (use_robust_val && is.na(robust_thresh_val)) robust_thresh_val <- 3
-      
+
+      use_ransac_raw <- if (!is.na(useransac_col)) trimws(as.character(df[[useransac_col]][i])) else NA_character_
+      use_ransac_val <- !is.na(use_ransac_raw) && tolower(use_ransac_raw) %in% c("true", "1", "yes", "oui")
+      ransac_thresh_val <- if (!is.na(ransacthresh_col)) {
+        suppressWarnings(as.numeric(df[[ransacthresh_col]][i]))
+      } else {
+        NA_real_
+      }
+      if (use_ransac_val && is.na(ransac_thresh_val)) ransac_thresh_val <- 100
+
       if (!nzchar(sample_raw) || is.na(bw_filter) || is.na(int_filter) ||
           is.na(min_dens) || is.na(bw_model)) {
         results <- rbind(results, data.frame(Sample = sample_raw, Status = "Ignoré (valeurs manquantes)"))
@@ -13798,19 +13876,21 @@ observeEvent(input$applyBatchKernelParams, ignoreNULL = TRUE, {
         intensity_filter = int_filter,
         min_density      = min_dens,
         use_robust       = use_robust_val,
-        robust_threshold = robust_thresh_val
+        robust_threshold = robust_thresh_val,
+        use_ransac       = use_ransac_val,
+        ransac_threshold = ransac_thresh_val
       )
-      
+
       results <- rbind(results, data.frame(
         Sample = sample_sel,
         Status = if (isTRUE(res$success)) "OK" else paste("Échec :", res$reason)
       ))
     }
   })
-  
+
   n_ok <- sum(results$Status == "OK")
   n_other <- nrow(results) - n_ok
-  
+
   cat("--- Batch import kernel density (NRM) : résultats ---\n")
   print(results)
   
